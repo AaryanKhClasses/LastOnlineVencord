@@ -87,6 +87,22 @@ export class PresenceTracker {
         return this.trackedUsers.has(userId)
     }
 
+    restoreFromStore(store: { users: Record<string, TrackedUser> }): void {
+        for(const [userId, tracked] of Object.entries(store.users ?? {})) {
+            if(!this.isTracking(userId)) this.addUser(userId, tracked.addedAt)
+            const user = this.trackedUsers.get(userId)
+            if(user) user.lastSeen = cloneLastSeen(tracked.lastSeen)
+        }
+    }
+
+    toStore(): { version: number, users: Record<string, TrackedUser> } {
+        const users: Record<string, TrackedUser> = {}
+        for(const [userId, user] of this.trackedUsers) {
+            users[userId] = cloneTrackedUser(user)
+        }
+        return { version: 1, users }
+    }
+
     clear(): void {
         this.trackedUsers.clear()
     }
