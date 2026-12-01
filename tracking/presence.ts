@@ -48,9 +48,16 @@ export function arePresenceObservationsEqual(
 export class PresenceObserver {
     private readonly observations = new Map<string, PresenceObservation>()
 
+    seed(userId: string, status?: string): void {
+        this.observations.set(userId, {
+            userId,
+            status: normalizePresenceStatus(status),
+            observedAt: Date.now()
+        })
+    }
+
     observe(update: DiscordPresenceUpdate): PresenceObservation | null {
         const userId = update.user?.id
-
         if(!userId) return null
 
         const observation: PresenceObservation = {
