@@ -2,16 +2,17 @@ import * as DataStore from '@api/DataStore'
 import { definePluginSettings } from '@api/Settings'
 import definePlugin, { OptionType } from '@utils/types'
 import { findStoreLazy } from '@webpack'
-import { ChannelStore, PresenceStore } from '@webpack/common'
+import { ChannelStore, PresenceStore, React } from '@webpack/common'
+import './styles.css'
 import { normalizePresenceStatus, PresenceObserver, type PresenceUpdateEvent } from './tracking/presence'
 import { PresenceTracker } from './tracking/tracker'
 import type { LastOnlineStore, PresenceStatus } from './types'
+import { formatRelativeTime } from './utils/time'
 
 const presenceObserver = new PresenceObserver()
 const presenceTracker = new PresenceTracker()
 
 const activeStatuses: PresenceStatus[] = ['online', 'idle', 'dnd']
-
 const activeTracked = new Set<string>()
 
 const settings = definePluginSettings({
@@ -150,6 +151,16 @@ export default definePlugin({
     ],
     settings,
 
+    patches: [
+        {
+            find: 'PrivateChannel.renderAvatar',
+            replacement: {
+                match: /(subText:)(.+?)(?=,name:)/,
+                replace: '$1$self.shouldShowLastOnline(t.recipients?.length === 1 ? { id: t.recipients[0] } : null)?$self.buildLastOnline({ id: t.recipients[0] }):$2'
+            }
+        }
+    ],
+
     flux: {
         PRESENCE_UPDATES({ updates }: PresenceUpdateEvent) {
             for(const update of updates) {
@@ -239,5 +250,34 @@ export default definePlugin({
 
     isTracking(userId: string) {
         return activeTracked.has(userId)
+    },
+
+    shouldShowLastOnline(user: { id?: string } | null | undefined) {
+        if(!settings.store.showLastOnline) return false
+        if(!user?.id) return false
+        if(!this.isTracking(user.id)) return false
+
+        const lastSeen = this.getLastSeen(user.id)
+        if(!lastSeen?.lastOnlineAt) return false
+
+        if(settings.store.onlyWhenOffline) {
+            const status = normalizePresenceStatus(PresenceStore.getStatus(user.id))
+            if(status !== 'offline') return false
+        }
+
+        return true
+    },
+
+    buildLastOnline(user: { id?: string } | null | undefined) {
+        if(!user?.id) return null
+        const lastSeen = this.getLastSeen(user.id)
+        if(!lastSeen?.lastOnlineAt) return null
+
+        return React.createElement(
+            'div',
+            { className: 'lastonline' },
+            'Last Online ',
+            formatRelativeTime(lastSeen.lastOnlineAt)
+        )
     }
 })
