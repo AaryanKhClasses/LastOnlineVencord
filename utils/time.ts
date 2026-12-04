@@ -6,7 +6,7 @@ export function formatRelativeTime(timestamp: number, now = Date.now()): string 
     const hours = Math.floor(minutes / 60)
     const days = Math.floor(hours / 24)
 
-    if(seconds < 60) return "Just now"
+    if(seconds < 60) return 'Just now'
     if(minutes < 60) return `${minutes}m ago`
 
     if(hours < 24) {
@@ -22,8 +22,4 @@ export function formatRelativeTime(timestamp: number, now = Date.now()): string 
     }
 
     return new Date(timestamp).toLocaleDateString()
-}
-
-export function formatTimestamp(timestamp: number): string {
-    return new Date(timestamp).toLocaleString()
 }

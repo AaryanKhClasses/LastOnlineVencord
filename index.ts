@@ -2,7 +2,7 @@ import * as DataStore from '@api/DataStore'
 import { definePluginSettings } from '@api/Settings'
 import definePlugin, { OptionType } from '@utils/types'
 import { findStoreLazy } from '@webpack'
-import { ChannelStore, PresenceStore, React } from '@webpack/common'
+import { ChannelStore, PresenceStore, React, useEffect, useState } from '@webpack/common'
 import './styles.css'
 import { normalizePresenceStatus, PresenceObserver, type PresenceUpdateEvent } from './tracking/presence'
 import { PresenceTracker } from './tracking/tracker'
@@ -12,6 +12,9 @@ import { formatRelativeTime } from './utils/time'
 const presenceObserver = new PresenceObserver()
 const presenceTracker = new PresenceTracker()
 
+type PrivateChannelSortStoreLike = { getPrivateChannelIds?: () => string[] }
+const PrivateChannelSortStore = findStoreLazy('PrivateChannelSortStore') as PrivateChannelSortStoreLike
+
 const activeStatuses: PresenceStatus[] = ['online', 'idle', 'dnd']
 const activeTracked = new Set<string>()
 
@@ -20,8 +23,8 @@ const settings = definePluginSettings({
         type: OptionType.SELECT,
         description: 'Which users should be tracked',
         options: [
-            { label: 'Selected users only', value: 'selected', default: true },
-            { label: 'Top DMs', value: 'topDms' },
+            { label: 'Selected users only', value: 'selected' },
+            { label: 'Top DMs', value: 'topDms', default: true },
             { label: 'All DMs', value: 'allDms' }
         ]
     },
@@ -51,17 +54,17 @@ const settings = definePluginSettings({
 
 let refreshTimer: ReturnType<typeof setInterval> | null = null
 let saveTimer: ReturnType<typeof setTimeout> | null = null
+let started = false
 
-function getTopDmUserIds(count: number): string[] {
-    const store = findStoreLazy('PrivateChannelSortStore') as { getPrivateChannelIds?: () => string[] } | undefined
-    const channelIds = store?.getPrivateChannelIds?.() ?? []
+function getDmUserIds(limit = Number.POSITIVE_INFINITY): string[] {
+    const channelIds = PrivateChannelSortStore.getPrivateChannelIds?.() ?? []
     const result: string[] = []
     const seen = new Set<string>()
 
     for(const channelId of channelIds) {
-        if(result.length >= count) break
+        if(result.length >= limit) break
         const channel = ChannelStore.getChannel(channelId)
-        if(!channel || channel.type !== 1) continue
+        if(!channel || (channel.type !== 1 && channel.isDM?.() !== true)) continue
 
         const userId = typeof channel.getRecipientId === 'function'
             ? channel.getRecipientId()
@@ -75,52 +78,49 @@ function getTopDmUserIds(count: number): string[] {
     return result
 }
 
-function getAllDmUserIds(): string[] {
-    const store = findStoreLazy('PrivateChannelSortStore') as { getPrivateChannelIds?: () => string[] } | undefined
-    const channelIds = store?.getPrivateChannelIds?.() ?? []
-    const result: string[] = []
-    const seen = new Set<string>()
-
-    for(const channelId of channelIds) {
-        const channel = ChannelStore.getChannel(channelId)
-        if(!channel || channel.type !== 1) continue
-        const userId = typeof channel.getRecipientId === 'function'
-            ? channel.getRecipientId()
-            : channel.recipients?.[0]
-
-        if(!userId || seen.has(userId)) continue
-        seen.add(userId)
-        result.push(userId)
-    }
-
-    return result
+function parseUserIds(value: string): string[] {
+    return value
+        .split(/[\s,]+/)
+        .map((id: string) => id.trim())
+        .filter(id => /^\d+$/.test(id))
 }
 
 function computeTrackedUserIds(): string[] {
     const mode = settings.store.trackingMode
 
-    if(mode === 'selected') {
-        return settings.store.trackedUserIds
-            .split(/[\s,]+/)
-            .map((id: string) => id.trim())
-            .filter(Boolean)
+    if(mode === 'selected') return parseUserIds(settings.store.trackedUserIds)
+    if(mode === 'allDms') return getDmUserIds()
+
+    const count = Number.isFinite(settings.store.topDmCount) ? Math.max(1, Math.floor(settings.store.topDmCount)) : 10
+    return getDmUserIds(count)
+}
+
+function seedTrackedUser(userId: string) {
+    if(!presenceTracker.isTracking(userId)) presenceTracker.addUser(userId)
+
+    const status = normalizePresenceStatus(PresenceStore.getStatus(userId))
+    presenceObserver.seed(userId, status)
+
+    if(activeStatuses.includes(status)) {
+        presenceTracker.initializeUser(userId, {
+            userId,
+            status,
+            observedAt: Date.now()
+        })
     }
-
-    if(mode === 'allDms') return getAllDmUserIds()
-
-    return getTopDmUserIds(settings.store.topDmCount)
 }
 
 function refreshTrackedUsers() {
     const desired = new Set(computeTrackedUserIds())
 
     for(const userId of desired) {
-        if(!presenceTracker.isTracking(userId)) presenceTracker.addUser(userId)
+        if(!activeTracked.has(userId)) seedTrackedUser(userId)
         activeTracked.add(userId)
     }
 
     for(const userId of Array.from(activeTracked)) {
-        if(!desired.has(userId)) activeTracked.delete(userId)
+        if(desired.has(userId)) continue
+        activeTracked.delete(userId)
     }
 }
 
@@ -128,7 +128,7 @@ function scheduleSave() {
     if(saveTimer) return
     saveTimer = setTimeout(() => {
         saveTimer = null
-        void DataStore.set('LastOnline_v1', presenceTracker.toStore())
+        void DataStore.set('LastOnline_v1', presenceTracker.toStore()).catch(() => { })
     }, 5000)
 }
 
@@ -137,7 +137,31 @@ async function flushSave() {
         clearTimeout(saveTimer)
         saveTimer = null
     }
-    await DataStore.set('LastOnline_v1', presenceTracker.toStore())
+
+    try {
+        await DataStore.set('LastOnline_v1', presenceTracker.toStore())
+    } catch {
+        // ignore
+    }
+}
+
+function LastOnlineText({ userId }: { userId: string }) {
+    const [, setTick] = useState(0)
+
+    useEffect(() => {
+        const timer = setInterval(() => setTick((t: number) => t + 1), 30000)
+        return () => clearInterval(timer)
+    }, [])
+
+    const lastSeen = presenceTracker.getLastSeen(userId)
+    if(!lastSeen?.lastOnlineAt) return null
+
+    return React.createElement(
+        'div',
+        { className: 'vc-lastonline' },
+        'Last Online ',
+        formatRelativeTime(lastSeen.lastOnlineAt)
+    )
 }
 
 export default definePlugin({
@@ -163,6 +187,8 @@ export default definePlugin({
 
     flux: {
         PRESENCE_UPDATES({ updates }: PresenceUpdateEvent) {
+            if(!updates?.length) return
+
             for(const update of updates) {
                 const observation = presenceObserver.observe(update)
                 if(!observation) continue
@@ -173,75 +199,44 @@ export default definePlugin({
                 }
 
                 const lastSeen = presenceTracker.observe(observation)
-                console.info('[LastOnline] Presence changed', observation)
-                if(lastSeen) {
-                    console.info('[LastOnline] Last seen updated', lastSeen)
-                    scheduleSave()
-                }
+                if(!lastSeen) continue
 
+                scheduleSave()
                 if(observation.status === 'offline') void flushSave()
             }
         }
     },
 
     async start() {
+        started = true
         presenceObserver.clear()
         presenceTracker.clear()
         activeTracked.clear()
 
         const stored = await DataStore.get<LastOnlineStore>('LastOnline_v1')
-        if(stored) presenceTracker.restoreFromStore(stored)
+        if(stored?.users) presenceTracker.restoreFromStore(stored)
 
         refreshTrackedUsers()
 
-        const userIds = PresenceStore.getUserIds()
-        const statusCounts = {
-            online: 0,
-            idle: 0,
-            dnd: 0,
-            offline: 0,
-            unknown: 0
-        }
-
-        for(const userId of userIds) {
-            const status = normalizePresenceStatus(PresenceStore.getStatus(userId))
-            statusCounts[status]++
-
+        for(const userId of PresenceStore.getUserIds()) {
             if(!activeTracked.has(userId)) continue
-
-            presenceObserver.seed(userId, status)
-
-            if(activeStatuses.includes(status)) {
-                presenceTracker.initializeUser(userId, {
-                    userId,
-                    status,
-                    observedAt: Date.now()
-                })
-            } else if(!presenceTracker.isTracking(userId)) {
-                presenceTracker.addUser(userId)
-            }
+            seedTrackedUser(userId)
         }
-
-        console.info('[LastOnline] Started')
-        console.info('[LastOnline] Initial presence cache', {
-            cachedUsers: userIds.length,
-            trackedUsers: activeTracked.size,
-            statusCounts
-        })
 
         refreshTimer = setInterval(refreshTrackedUsers, 60000)
     },
 
     async stop() {
+        started = false
         if(refreshTimer) {
             clearInterval(refreshTimer)
             refreshTimer = null
         }
+
         presenceObserver.clear()
         await flushSave()
         presenceTracker.clear()
         activeTracked.clear()
-        console.info('[LastOnline] Stopped')
     },
 
     getLastSeen(userId: string) {
@@ -253,11 +248,12 @@ export default definePlugin({
     },
 
     shouldShowLastOnline(user: { id?: string } | null | undefined) {
+        if(!started) return false
         if(!settings.store.showLastOnline) return false
         if(!user?.id) return false
-        if(!this.isTracking(user.id)) return false
+        if(!activeTracked.has(user.id)) return false
 
-        const lastSeen = this.getLastSeen(user.id)
+        const lastSeen = presenceTracker.getLastSeen(user.id)
         if(!lastSeen?.lastOnlineAt) return false
 
         if(settings.store.onlyWhenOffline) {
@@ -270,14 +266,6 @@ export default definePlugin({
 
     buildLastOnline(user: { id?: string } | null | undefined) {
         if(!user?.id) return null
-        const lastSeen = this.getLastSeen(user.id)
-        if(!lastSeen?.lastOnlineAt) return null
-
-        return React.createElement(
-            'div',
-            { className: 'lastonline' },
-            'Last Online ',
-            formatRelativeTime(lastSeen.lastOnlineAt)
-        )
+        return React.createElement(LastOnlineText, { userId: user.id })
     }
 })
