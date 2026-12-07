@@ -169,8 +169,8 @@ export default definePlugin({
     description: 'Track when Discord users were last observed online.',
     authors: [
         {
-            name: 'AaryanKh',
-            id: 0n
+            name: 'aaryankh',
+            id: 639352891018051584n
         }
     ],
     settings,
